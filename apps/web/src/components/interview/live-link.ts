@@ -1,4 +1,5 @@
 import { RealtimeClient, type RealtimeChannel } from "@supabase/supabase-js";
+import { keepConnecting } from "@/lib/realtime-guard";
 import { scriptTopic } from "./live-words";
 
 /** How a member's live script reaches the admins who read it, whatever the network and
@@ -115,7 +116,7 @@ class Link {
     this.close();
     const generation = ++this.generation;
     const { url, key, token } = this.access;
-    const client = new RealtimeClient(`${url}/realtime/v1`, {
+    const client = keepConnecting(new RealtimeClient(`${url}/realtime/v1`, {
       params: { apikey: key },
       accessToken: token,
       worker: true,
@@ -123,7 +124,7 @@ class Link {
       heartbeatIntervalMs: 12_000,
       timeout: 20_000,
       reconnectAfterMs: (tries: number) => [300, 800, 1_500, 3_000][tries - 1] ?? 5_000,
-    });
+    }));
     this.client = client;
     this.probedAt = 0;
     // The library's heartbeat is the probe: the server answers it after all that came before it.
