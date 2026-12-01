@@ -1,6 +1,7 @@
 import { RealtimeClient, type RealtimeChannel } from "@supabase/supabase-js";
 import { startClock } from "@/components/interview/live-link";
 import { clearVoice, gathered } from "@/components/meet/rtc";
+import { keepConnecting } from "@/lib/realtime-guard";
 
 /** How a member's computer sound reaches the admins who listen to it.
  *
@@ -18,7 +19,9 @@ import { clearVoice, gathered } from "@/components/meet/rtc";
 const CLOCK_URL = "/live-clock.js";
 const HEARTBEAT_MS = 12_000;
 const REFRESH_MS = 240_000;       // a hidden tab does not renew its sign-in by itself
-const REOPEN_MS = 15_000;         // a channel not back by then is opened again
+/** How long a channel may take to come back before it is opened again: longer each time, so a
+ * slow line is not cut off just before it joins, over and over. */
+const reopenPatience = (tries: number) => Math.min(30_000, 15_000 * 1.5 ** tries);
 const OFFER_PATIENCE_MS = 15_000; // an offer not connected by then may be made again
 const ASK_MS = 3_000;             // how often an admin not yet hearing asks
 const GONE_MS = 20_000;           // silence for this long: is the member still sharing?
@@ -46,6 +49,8 @@ class SoundChannel {
   private openedAt = 0;
   private refreshedAt = 0;
   private generation = 0;
+  /** Times opened again without joining in between. */
+  private tries = 0;
 
   constructor(private access: SoundAccess, private topic: string, private onSignal: (signal: Signal) => void,
     private onJoined: () => void, private onRefused: () => void) {}
@@ -54,10 +59,10 @@ class SoundChannel {
     this.shut();
     const generation = ++this.generation;
     const { url, key, token } = this.access;
-    const client = new RealtimeClient(`${url}/realtime/v1`, {
+    const client = keepConnecting(new RealtimeClient(`${url}/realtime/v1`, {
       params: { apikey: key }, accessToken: token, worker: true, workerUrl: CLOCK_URL, heartbeatIntervalMs: HEARTBEAT_MS, timeout: 20_000,
       reconnectAfterMs: (tries: number) => [300, 800, 1_500, 3_000][tries - 1] ?? 5_000,
-    });
+    }));
     this.client = client;
     this.openedAt = this.refreshedAt = Date.now();
     const channel = client.channel(this.topic, { config: { private: true, broadcast: { self: false } } })
@@ -68,7 +73,7 @@ class SoundChannel {
       channel.subscribe((status, error) => {
         if (generation !== this.generation) return;
         this.joined = status === "SUBSCRIBED";
-        if (this.joined) this.onJoined();
+        if (this.joined) { this.tries = 0; this.onJoined(); }
         // Refused by the database, not a passing loss of the network: that one comes back.
         else if (status === "CHANNEL_ERROR" && /unauthori[sz]ed|permission/i.test(error?.message ?? "")) this.onRefused();
       });
@@ -77,7 +82,10 @@ class SoundChannel {
 
   /** Called on each tick of the clock: keeps the sign-in fresh and the channel open. */
   keepUp() {
-    if (!this.joined && Date.now() - this.openedAt > REOPEN_MS) return this.open();
+    if (!this.joined && Date.now() - this.openedAt > reopenPatience(this.tries)) {
+      this.tries += 1;
+      return this.open();
+    }
     if (Date.now() - this.refreshedAt > REFRESH_MS) {
       this.refreshedAt = Date.now();
       void this.client?.setAuth().catch(() => {});
